@@ -1,4 +1,6 @@
-# MTPPy
+# MTPPy1.0
+
+:warning: **DEPRECATED** - all further development for takes place in [MTPPy2.0](https://gitlab.hrz.tu-chemnitz.de/process-to-order-group/mtppy2.0) on the TU Chemnitz Gitlab :warning:
 
 ## Modular automation
 Modular Automation defined in VDI/VDE/NAMUR 2658 offers promising technologies for the process and chemical industry.
