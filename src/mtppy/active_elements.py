@@ -1,13 +1,127 @@
 import logging
 import threading
+from collections.abc import Callable
 
 from mtppy.attribute import Attribute
 
-from mtppy.operation_source_mode import OperationSourceModeActiveElements
+from mtppy.operation_source_mode import OperationSourceModeElement, OperationMode, OperationSourceMode
 from mtppy.suc_data_assembly import SUCActiveElement
 
 from time import sleep
 from simple_pid import PID
+
+_logger = logging.getLogger(__name__)
+
+
+class Locks():
+    """Class that implements the locks for the active elements. Implements the locks for permission, interlock and protect."""
+
+    def __init__(self, perm_en=False, intl_en=False, prot_en=False, expext_save_pos_func: Callable[[], None] = None):
+
+        self.perm_en = perm_en
+        self.intl_en = intl_en
+        self.prot_en = prot_en
+
+        self._expect_save_pos = expext_save_pos_func
+
+        self.permit = threading.Lock()
+        self.interlock = threading.Lock()
+        self.protect = threading.Lock()
+
+        self.attributes = {
+            'PermEn': Attribute('PermEn', bool, init_value=perm_en),
+            'Permit': Attribute('Permit', bool, init_value=1, sub_cb=self.__set_permit),
+            'IntlEn': Attribute('IntlEn', bool, init_value=intl_en),
+            'Interlock': Attribute('Interlock', bool, init_value=1, sub_cb=self.__set_interlock),
+            'ProtEn': Attribute('ProtEn', bool, init_value=prot_en),
+            'Protect': Attribute('Protect', bool, init_value=1, sub_cb=self.__set_protect),
+        }
+
+    def _run_allowed(self):
+        if self.attributes['PermEn'].value and self.attributes['Permit'].value == 0:
+            _logger.debug('Permission is not given')
+            return False
+        if self.attributes['IntlEn'].value and self.attributes['Interlock'].value == 0:
+            _logger.debug('Interlock is active')
+            return False
+        if self.attributes['ProtEn'].value and self.attributes['Protect'].value == 0:
+            _logger.debug('Protect is active')
+            return False
+        return True
+
+    def __set_permit(self, value: bool):
+        """Callback function for Permit attribute."""
+        _logger.debug(f'Permit set to {value}')
+        if self.attributes['Permit'].value == value:
+            return
+        self.set_permit(value)
+
+    def set_permit(self, value: bool):
+        """Set Permit attribute with safety checks."""
+        # don't set Permit to False if PermEn is False
+        if not self.attributes['PermEn'].value:
+            self.attributes['Permit'].set_value(True)
+            return
+        # only set value if it is different from the current one
+        if self.attributes['Permit'].value != value:
+            if not value:
+                self.permit.acquire(blocking=False)
+            else:
+                self.permit.release()
+            self.attributes['Permit'].set_value(value)
+            return
+
+    def permit_status(self) -> bool:
+        return self.attributes['Permit'].value
+
+    def __set_interlock(self, value: bool):
+        """Callback function for Interlock attribute."""
+        _logger.debug(f'Interlock set to {value}')
+        if self.attributes['Interlock'].value == value:
+            return
+        self.set_interlock(value)
+
+    def set_interlock(self, value: bool):
+        """Set Interlock attribute with safety checks."""
+        # don't set Interlock to False if IntlEn is False
+        if not self.attributes['IntlEn'].value:
+            self.attributes['Interlock'].set_value(True)
+            return
+        if self.attributes['Interlock'].value != value:
+            if not value:
+                self.interlock.acquire(blocking=False)
+            else:
+                self.interlock.release()
+            self.attributes['Interlock'].set_value(value)
+            self._expect_save_pos()
+
+    def interlock_status(self) -> bool:
+        return self.attributes['Interlock'].value
+
+    def __set_protect(self, value: bool):
+        """Callback function for Protect attribute."""
+        _logger.debug('Protect set to %s' % value)
+        if self.attributes['Protect'].value == value:
+            return
+        self.set_protect(value)
+
+    def set_protect(self, value: bool, reset=False):
+        """Set Protect attribute with safety checks.  
+        Reset should be True if called from reset_vlv function."""
+        if not self.attributes['ProtEn'].value:
+            self.attributes['Protect'].set_value(True)
+            return
+
+        if reset:
+            self.protect.release()
+            self.attributes['Protect'].set_value(True)
+        else:
+            self.protect.acquire(blocking=False)
+            self.attributes['Protect'].set_value(False)
+        self._expect_save_pos()
+
+    def protect_status(self) -> bool:
+        return self.attributes['Protect'].value
 
 
 class AnaVlv(SUCActiveElement):
@@ -20,7 +134,9 @@ class AnaVlv(SUCActiveElement):
         """
         super().__init__(tag_name, tag_description)
 
-        self.op_src_mode = OperationSourceModeActiveElements()
+        self.op_src_mode = OperationSourceModeElement()
+
+        self.locks = Locks(perm_en, intl_en, prot_en, self._expect_save_pos)
 
         self.pos_min = pos_min
         self.pos_max = pos_max
@@ -33,13 +149,11 @@ class AnaVlv(SUCActiveElement):
 
         self.safe_pos = safe_pos
         self.safe_pos_en = safe_pos_en
-        self.perm_en = perm_en
-        self.intl_en = intl_en
-        self.prot_en = prot_en
 
         self._add_attribute(Attribute('SafePos', bool, init_value=safe_pos))
         self._add_attribute(Attribute('SafePosEn', bool, init_value=self.safe_pos_en))
-        self._add_attribute(Attribute('SafePosAct', bool, init_value=False))  # default value should be true?
+        self._add_attribute(Attribute('SafePosAct', bool, init_value=False)
+                            )  # default value should be true?
         self._add_attribute(Attribute('OpenAut', bool, init_value=0, sub_cb=self.set_open_aut))
         self._add_attribute(Attribute('CloseAut', bool, init_value=0, sub_cb=self.set_close_aut))
         self._add_attribute(Attribute('OpenOp', bool, init_value=0, sub_cb=self.set_open_op))
@@ -61,13 +175,7 @@ class AnaVlv(SUCActiveElement):
         self._add_attribute(Attribute('CloseFbk', bool, init_value=False))
         self._add_attribute(Attribute('PosFbkCalc', bool, init_value=pos_fbk_calc))
         self._add_attribute(Attribute('PosFbk', float, init_value=pos_min))
-        self._add_attribute(Attribute('PermEn', bool, init_value=perm_en))
-        self._add_attribute(Attribute('Permit', bool, init_value=0))
-        self._add_attribute(Attribute('IntlEn', bool, init_value=intl_en))
-        self._add_attribute(Attribute('Interlock', bool, init_value=0))
-        self._add_attribute(Attribute('ProtEn', bool, init_value=prot_en))
-        self._add_attribute(Attribute('Protect', bool, init_value=0))
-        self._add_attribute(Attribute('ResetOp', bool, init_value=0, sub_cb=self.set_reset_op))
+        self._add_attribute(Attribute('ResetOp', bool, init_value=0, sub_cb=self._set_reset_op))
         self._add_attribute(Attribute('ResetAut', bool, init_value=0, sub_cb=self.set_reset_aut))
 
     def _expect_save_pos(self):
@@ -76,9 +184,9 @@ class AnaVlv(SUCActiveElement):
         else:
             if self.attributes['SafePosEn'].value:
                 self._go_save_pos()
+                self.attributes['SafePosAct'].set_value(True)
             else:  # hold position
-                logging.debug('Device has no safe position')
-            self.attributes['SafePosAct'].set_value(True)
+                _logger.debug('Device has no safe position')
 
     def _go_save_pos(self):
         if self.attributes['SafePos'].value == 1:
@@ -90,59 +198,50 @@ class AnaVlv(SUCActiveElement):
             safe_pos = self.attributes['PosMin'].value
 
         self.attributes['Pos'].set_value(safe_pos)
-        logging.debug('Pos set to safe position %s' % safe_pos)
+        _logger.debug('Pos set to safe position %s' % safe_pos)
 
         if self.attributes['PosFbkCalc'].value:
             self.attributes['PosFbk'].set_value(safe_pos)
 
     def set_open_aut(self, value: bool):
-        logging.debug(f'OpenAut set to {value}')
+        _logger.debug(f'OpenAut set to {value}')
         if self.op_src_mode.attributes['StateAutAct'].value:
             if value and self._run_allowed():
                 self._run_open_vlv()
 
     def set_close_aut(self, value: bool):
-        logging.debug(f'CloseAut set to {value}')
+        _logger.debug(f'CloseAut set to {value}')
         if self.op_src_mode.attributes['StateAutAct'].value:
             if value and self._run_allowed():
                 self._run_close_vlv()
 
     def set_reset_aut(self, value: bool):
-        logging.debug(f'ResetAut set to {value}')
+        _logger.debug(f'ResetAut set to {value}')
         if self.op_src_mode.attributes['StateAutAct'].value and value:
             self._reset_vlv()
 
     def set_open_op(self, value: bool):
-        logging.debug(f'OpenOp set to {value}')
+        _logger.debug(f'OpenOp set to {value}')
         if self.op_src_mode.attributes['StateOpAct'].value:
             if value and self._run_allowed():
                 self._run_open_vlv()
-                self.attributes['OpenOp'].value = False
+                self.attributes['OpenOp'].set_value(False)
 
     def set_close_op(self, value: bool):
-        logging.debug(f'CloseOp set to {value}')
+        _logger.debug(f'CloseOp set to {value}')
         if self.op_src_mode.attributes['StateOpAct'].value:
             if value and self._run_allowed():
                 self._run_close_vlv()
-                self.attributes['CloseOp'].value = False
+                self.attributes['CloseOp'].set_value(False)
 
-    def set_reset_op(self, value: bool):
-        logging.debug(f'ResetOp set to {value}')
+    def _set_reset_op(self, value: bool):
+        _logger.debug(f'ResetOp set to {value}')
         if self.op_src_mode.attributes['StateOpAct'].value and value:
             self._reset_vlv()
             self.attributes['ResetOp'].set_value(False)
 
     def _run_allowed(self):
-        if self.attributes['PermEn'].value and self.attributes['Permit'].value == 0:
-            logging.debug(f'Permission is not given')
-            return False
-        if self.attributes['IntlEn'].value and self.attributes['Interlock'].value == 0:
-            logging.debug(f'Interlock is active')
-            return False
-        if self.attributes['ProtEn'].value and self.attributes['Protect'].value == 0:
-            logging.debug(f'Protect is active')
-            return False
-        return True
+        return self.locks._run_allowed()
 
     def _run_open_vlv(self):
         self.attributes['OpenAct'].set_value(True)
@@ -161,8 +260,8 @@ class AnaVlv(SUCActiveElement):
             self.attributes['CloseFbk'].set_value(True)
 
     def _reset_vlv(self):
-        if self.attributes['ProtEn'].value and self.attributes['Protect'].value == 0:
-            self.attributes['Protect'].set_value(True)
+        if self.locks.attributes['ProtEn'].value and self.locks.attributes['Protect'].value == 0:
+            self.locks.set_protect(True, reset=True)
             self.attributes['SafePosAct'].set_value(False)
         self.attributes['OpenAct'].set_value(False)
         if self.attributes['OpenFbkCalc']:
@@ -172,12 +271,12 @@ class AnaVlv(SUCActiveElement):
             self.attributes['CloseFbk'].set_value(False)
 
     def set_pos_int(self, value: float):
-        logging.debug(f'PosInt set to {value}')
+        _logger.debug(f'PosInt set to {value}')
         if self.op_src_mode.attributes['SrcIntAct'].value:
             self._set_pos(value)
 
     def set_pos_man(self, value: float):
-        logging.debug(f'PosMan set to {value}')
+        _logger.debug(f'PosMan set to {value}')
         if self.op_src_mode.attributes['SrcManAct'].value:
             self._set_pos(value)
 
@@ -197,7 +296,7 @@ class AnaVlv(SUCActiveElement):
 
     def _set_pos(self, value: float):
         if not self._run_allowed():
-            logging.debug('No position change is allowed')
+            _logger.debug('No position change is allowed')
             return
 
         if self.valid_value(value):
@@ -209,60 +308,37 @@ class AnaVlv(SUCActiveElement):
 
             # if SafePosAct is active, safety setting for the position is accepted
             elif self.attributes['SafePosAct'].value or \
-                    (self.attributes['PermEn'].value and self.attributes['Permit'].value == 0):
-                logging.debug('manual or internal position specification inactive')
+                    (self.locks.attributes['PermEn'].value and self.locks.attributes['Permit'].value == 0):
+                _logger.debug('manual or internal position specification inactive')
                 return
 
             self.attributes['Pos'].set_value(value)
-            logging.debug('Pos set to %s' % value)
+            _logger.debug('Pos set to %s' % value)
             if self.attributes['PosFbkCalc'].value:
                 self.attributes['PosFbk'].set_value(value)
         else:
-            logging.debug('Pos cannot be set to %s (out of range)' % value)
+            _logger.debug('Pos cannot be set to %s (out of range)' % value)
 
     def set_pos_rbk(self, value: float):
         corr_value = self._correct_value(value)
         self.attributes['PosRbk'].set_value(corr_value)
-        logging.debug(f'PosRbk set to {value}')
+        _logger.debug(f'PosRbk set to {value}')
 
     def set_pos_fbk(self, value: float):
         if not self.attributes['PosFbkCalc'].value:
             corr_value = self._correct_value(value)
             self.attributes['PosFbk'].set_value(corr_value)
-            logging.debug(f'PosFbk set to {value}')
+            _logger.debug(f'PosFbk set to {value}')
 
     def set_open_fbk(self, value: bool):
         if not self.attributes['OpenFbkCalc'].value:
             self.attributes['OpenFbk'].set_value(value)
-            logging.debug(f'OpenFbk set to {value}')
+            _logger.debug(f'OpenFbk set to {value}')
 
     def set_close_fbk(self, value: bool):
         if not self.attributes['CloseFbkCalc'].value:
             self.attributes['CloseFbk'].set_value(value)
-            logging.debug(f'CloseFbk set to {value}')
-
-    def set_permit(self, value: bool):
-        if not self.attributes['PermEn'].value:
-            value = True
-        self.attributes['Permit'].set_value(value)
-        logging.debug('Permit set to %s' % value)
-        self.attributes['SafePosAct'].set_value(False)  # safety position should not be activated for permit mode
-
-    def set_interlock(self, value: bool):
-        if not self.attributes['IntlEn'].value:
-            value = True
-        self.attributes['Interlock'].set_value(value)
-        logging.debug('Interlock set to %s' % value)
-        self._expect_save_pos()
-
-    def set_protect(self, value: bool):
-        if not self.attributes['ProtEn'].value:
-            value = True
-        if value:
-            self._reset_vlv()
-        self.attributes['Protect'].set_value(value)
-        logging.debug('Protect set to %s' % value)
-        self._expect_save_pos()
+            _logger.debug(f'CloseFbk set to {value}')
 
     def get_pos(self):
         return self.attributes['Pos'].value
@@ -336,7 +412,7 @@ class MonAnaVlv(AnaVlv):
             safe_pos = self.attributes['PosMin'].value
 
         self.attributes['Pos'].set_value(safe_pos)
-        logging.debug('Pos set to safe position %s' % safe_pos)
+        _logger.debug('Pos set to safe position %s' % safe_pos)
         if self.attributes['MonEn'].value:
             self.monitored_values.pos = safe_pos
             self.monitor_pos_thread = threading.Thread(target=self.monitor_position_reached)
@@ -392,14 +468,15 @@ class MonAnaVlv(AnaVlv):
         """
         while True:
             if self.monitored_values.stop_event_lock.is_set():
-                logging.debug('static monitoring stopped')
+                _logger.debug('static monitoring stopped')
                 break
-            states, control_signals = self.compare_states_control_signals(self.attributes['MonStatTi'].value)
+            states, control_signals = self.compare_states_control_signals(
+                self.attributes['MonStatTi'].value)
 
             if not all(states):  # if the states of valve changed
                 if all(control_signals):  # but the control signals did not change
                     self.attributes['MonStatErr'].set_value(True)
-                    logging.debug('Static error set to True')
+                    _logger.debug('Static error set to True')
                     self._handle_monitored_error()
 
     def monitor_dynamic_error(self):
@@ -408,14 +485,15 @@ class MonAnaVlv(AnaVlv):
         """
         while True:
             if self.monitored_values.stop_event_lock.is_set():
-                logging.debug('dynamic monitoring stopped')
+                _logger.debug('dynamic monitoring stopped')
                 break
-            states, control_signals = self.compare_states_control_signals(self.attributes['MonDynTi'].value)
+            states, control_signals = self.compare_states_control_signals(
+                self.attributes['MonDynTi'].value)
 
             if all(states):  # if the states of valve did not changed
                 if not all(control_signals):  # but a control command is executed
                     self.attributes['MonDynErr'].set_value(True)
-                    logging.debug('Dynamic error set to True')
+                    _logger.debug('Dynamic error set to True')
                     self._handle_monitored_error()
 
     def monitor_position_reached(self):
@@ -428,29 +506,29 @@ class MonAnaVlv(AnaVlv):
         self.attributes['PosReachedFbk'].set_value(PosReachedFbk)
         if not PosReachedFbk:
             self.attributes['MonPosErr'].set_value(True)
-            logging.debug('position error set to True')
+            _logger.debug('position error set to True')
             self._handle_monitored_error()
 
     def _handle_monitored_error(self):
         if self.attributes['MonSafePos']:
-            logging.debug('set valve to safety position')
+            _logger.debug('set valve to safety position')
             if self.attributes['SafePosEn'].value:
                 self._go_save_pos()
             else:
-                logging.debug('Device has no safe position')
+                _logger.debug('Device has no safe position')
             self.attributes['SafePosAct'].set_value(True)
 
     def start_monitor(self):
         if self.attributes['MonEn'].value:
             self.monitor_static_thread = threading.Thread(target=self.monitor_static_error)
             self.monitor_static_thread.start()
-            logging.debug('static monitoring start')
+            _logger.debug('static monitoring start')
             self.monitor_dynamic_thread = threading.Thread(target=self.monitor_dynamic_error)
             self.monitor_dynamic_thread.start()
-            logging.debug('dynamic monitoring start')
+            _logger.debug('dynamic monitoring start')
 
     def set_open_aut(self, value: bool):
-        logging.debug('OpenAut set to %s' % value)
+        _logger.debug('OpenAut set to %s' % value)
         if self.op_src_mode.attributes['StateAutAct'].value:
             if value and self._run_allowed():
                 if self.attributes['MonEn'].value:
@@ -466,11 +544,11 @@ class MonAnaVlv(AnaVlv):
                     self.monitored_values.lock.acquire()
                     self.monitored_values.close_aut = value
                     self.monitored_values.lock.release()
-                logging.debug('CloseAut set to %s' % value)
+                _logger.debug('CloseAut set to %s' % value)
                 self._run_close_vlv()
 
     def set_reset_aut(self, value: bool):
-        logging.debug('ResetAut set to %s' % value)
+        _logger.debug('ResetAut set to %s' % value)
         if self.op_src_mode.attributes['StateAutAct'].value and value:
             if self.attributes['MonEn'].value:
                 self.monitored_values.lock.acquire()
@@ -479,7 +557,7 @@ class MonAnaVlv(AnaVlv):
             self._reset_vlv()
 
     def set_open_op(self, value: bool):
-        logging.debug('OpenOp set to %s' % value)
+        _logger.debug('OpenOp set to %s' % value)
         if self.op_src_mode.attributes['StateOpAct'].value:
             if value and self._run_allowed():
                 if self.attributes['MonEn'].value:
@@ -487,10 +565,10 @@ class MonAnaVlv(AnaVlv):
                     self.monitored_values.open_op = value
                     self.monitored_values.lock.release()
                 self._run_open_vlv()
-                self.attributes['OpenOp'].value = False
+                self.attributes['OpenOp'].set_value(False)
 
     def set_close_op(self, value: bool):
-        logging.debug('CloseOp set to %s' % value)
+        _logger.debug('CloseOp set to %s' % value)
         if self.op_src_mode.attributes['StateOpAct'].value:
             if value and self._run_allowed():
                 if self.attributes['MonEn'].value:
@@ -498,10 +576,10 @@ class MonAnaVlv(AnaVlv):
                     self.monitored_values.close_op = value
                     self.monitored_values.lock.release()
                 self._run_close_vlv()
-                self.attributes['CloseOp'].value = False
+                self.attributes['CloseOp'].set_value(False)
 
-    def set_reset_op(self, value: bool):
-        logging.debug('ResetOp set to %s' % value)
+    def _set_reset_op(self, value: bool):
+        _logger.debug('ResetOp set to %s' % value)
         if self.op_src_mode.attributes['StateOpAct'].value and value:
             if self.attributes['MonEn'].value:
                 self.monitored_values.lock.acquire()
@@ -521,11 +599,11 @@ class MonAnaVlv(AnaVlv):
             # if SafePosAct is active, safety setting for the position is accepted
             elif self.attributes['SafePosAct'].value or \
                     (self.attributes['PermEn'].value and self.attributes['Permit'].value == 0):
-                logging.debug('manual or internal position specification inactive')
+                _logger.debug('manual or internal position specification inactive')
                 return
 
             self.attributes['Pos'].set_value(value)
-            logging.debug('Pos set to %s' % value)
+            _logger.debug('Pos set to %s' % value)
 
             # start monitor_pos_thread to after pos has been changed
             # if the position dose not change, there is no need to check the desired position
@@ -542,37 +620,50 @@ class MonAnaVlv(AnaVlv):
                 else:
                     self.attributes['PosFbk'].set_value(value)
         else:
-            logging.debug('Pos cannot be set to %s (out of range)' % value)
+            _logger.debug('Pos cannot be set to %s (out of range)' % value)
 
     def set_stop_monitor(self):
         self.monitored_values.stop_event_lock.set()
 
 
 class BinVlv(SUCActiveElement):
+    """Binary Valve (BinVlv). Table 40 from VDI/VDE/NAMUR 2658-3."""
+
     def __init__(self, tag_name: str, tag_description: str = '', open_fbk_calc: bool = True,
                  close_fbk_calc: bool = True,
                  safe_pos: int = 0, safe_pos_en: bool = False, perm_en: bool = False, intl_en: bool = False,
                  prot_en: bool = False):
         """
-        Binary Valve (BinVlv). Parameter names correspond attribute names in VDI/VDE/NAMUR 2658.
+        Binary Valve (BinVlv). Initializes the attributes according to VDI/VDE/NAMUR 2658-3 Table 40.
+
+        Args:
+            tag_name (str): Name of the Element.
+            tag_description (str): Description of the Element.
+            open_fbk_calc (bool): Open Feedback Source. 1: calculated, 0: sensor detection.
+            close_fbk_calc (bool): Close Feedback Source. 1: calculated, 0: sensor detection.
+            safe_pos (int): Safe Position. 1: open, 0: close.
+            safe_pos_en (bool): Hardware Safe Position enabled. 1: Device has a safe position, 0: Device has no safe position.
+            perm_en (bool): Enables the Permission Lock. 1: enabled, 0: disabled.
+            intl_en (bool): Enables the Interlock Lock. 1: enabled, 0: disabled.
+            prot_en (bool): Enables the Protection Lock. 1: enabled, 0: disabled.
         """
 
         super().__init__(tag_name, tag_description)
 
-        self.op_src_mode = OperationSourceModeActiveElements()
+        self.op_src_mode = OperationMode()
+
+        self.locks = Locks(perm_en, intl_en, prot_en, self._expect_save_pos)
 
         self.open_fbk_calc = open_fbk_calc
         self.close_fbk_calc = close_fbk_calc
 
         self.safe_pos = safe_pos
         self.safe_pos_en = safe_pos_en
-        self.perm_en = perm_en
-        self.intl_en = intl_en
-        self.prot_en = prot_en
 
         self._add_attribute(Attribute('SafePos', bool, init_value=safe_pos))
         self._add_attribute(Attribute('SafePosEn', bool, init_value=self.safe_pos_en))
-        self._add_attribute(Attribute('SafePosAct', bool, init_value=False))  # default value should be true?
+        self._add_attribute(Attribute('SafePosAct', bool, init_value=False)
+                            )  # default value should be true?
         self._add_attribute(Attribute('OpenOp', bool, init_value=0, sub_cb=self.set_open_op))
         self._add_attribute(Attribute('CloseOp', bool, init_value=0, sub_cb=self.set_close_op))
         self._add_attribute(Attribute('OpenAut', bool, init_value=0, sub_cb=self.set_open_aut))
@@ -582,13 +673,7 @@ class BinVlv(SUCActiveElement):
         self._add_attribute(Attribute('OpenFbk', bool, init_value=False))
         self._add_attribute(Attribute('CloseFbkCalc', bool, init_value=close_fbk_calc))
         self._add_attribute(Attribute('CloseFbk', bool, init_value=False))
-        self._add_attribute(Attribute('PermEn', bool, init_value=perm_en))
-        self._add_attribute(Attribute('Permit', bool, init_value=0))
-        self._add_attribute(Attribute('IntlEn', bool, init_value=intl_en))
-        self._add_attribute(Attribute('Interlock', bool, init_value=0))
-        self._add_attribute(Attribute('ProtEn', bool, init_value=prot_en))
-        self._add_attribute(Attribute('Protect', bool, init_value=0))
-        self._add_attribute(Attribute('ResetOp', bool, init_value=0, sub_cb=self.set_reset_op))
+        self._add_attribute(Attribute('ResetOp', bool, init_value=0, sub_cb=self._set_reset_op))
         self._add_attribute(Attribute('ResetAut', bool, init_value=0, sub_cb=self.set_reset_aut))
 
     def _expect_save_pos(self):
@@ -597,9 +682,9 @@ class BinVlv(SUCActiveElement):
         else:
             if self.attributes['SafePosEn'].value:
                 self._go_safe_pos()
+                self.attributes['SafePosAct'].set_value(True)
             else:
-                logging.debug('Device has no safe position')
-            self.attributes['SafePosAct'].set_value(True)
+                _logger.debug('Device has no safe position')
 
     def _go_safe_pos(self):
         if self.attributes['SafePos'].value:
@@ -608,53 +693,61 @@ class BinVlv(SUCActiveElement):
             self._run_close_vlv()
 
     def set_open_aut(self, value: bool):
-        logging.debug('OpenAut set to %s' % value)
+        _logger.debug('OpenAut set to %s' % value)
         if self.op_src_mode.attributes['StateAutAct'].value:
             if value and self._run_allowed():
                 self._run_open_vlv()
 
     def set_close_aut(self, value: bool):
-        logging.debug('CloseAut set to %s' % value)
+        _logger.debug('CloseAut set to %s' % value)
         if self.op_src_mode.attributes['StateAutAct'].value:
-            if value and self._run_allowed():
+            if value and self._run_allowed(for_close=True):
                 self._run_close_vlv()
 
     def set_reset_aut(self, value: bool):
-        logging.debug('ResetAut set to %s' % value)
+        _logger.debug('ResetAut set to %s' % value)
         if self.op_src_mode.attributes['StateAutAct'].value and value:
-            self._reset_vlv()
+            self.reset_vlv()
 
     def set_open_op(self, value: bool):
-        logging.debug('OpenOp set to %s' % value)
+        _logger.debug('OpenOp set to %s' % value)
+        if self.attributes['OpenOp'].value == value:
+            return
         if self.op_src_mode.attributes['StateOpAct'].value:
             if value and self._run_allowed():
                 self._run_open_vlv()
-                self.attributes['OpenOp'].value = False
+        self.attributes['OpenOp'].set_value(False)
 
     def set_close_op(self, value: bool):
-        logging.debug('CloseOp set to %s' % value)
+        _logger.debug('CloseOp set to %s' % value)
+        if self.attributes['CloseOp'].value == value:
+            return
         if self.op_src_mode.attributes['StateOpAct'].value:
-            if value and self._run_allowed():
+            if value and self._run_allowed(for_close=True):
                 self._run_close_vlv()
-                self.attributes['CloseOp'].value = False
+        self.attributes['CloseOp'].set_value(False)
 
-    def set_reset_op(self, value: bool):
-        logging.debug('ResetOp set to %s' % value)
+    def _set_reset_op(self, value: bool):
+        _logger.debug('ResetOp set to %s' % value)
+        if self.attributes['ResetOp'].value == value:
+            return
         if self.op_src_mode.attributes['StateOpAct'].value and value:
-            self._reset_vlv()
-            self.attributes['ResetOp'].set_value(False)
+            self.reset_vlv()
+        self.attributes['ResetOp'].set_value(False)
 
-    def _run_allowed(self):
-        if self.attributes['PermEn'].value and self.attributes['Permit'].value == 0:
-            logging.debug('Permission is not given')
-            return False
-        if self.attributes['IntlEn'].value and self.attributes['Interlock'].value == 0:
-            logging.debug('Interlock is active')
-            return False
-        if self.attributes['ProtEn'].value and self.attributes['Protect'].value == 0:
-            logging.debug('Protect is active')
-            return False
-        return True
+    def _run_allowed(self, for_close: bool = False):
+        """
+        Check if running the valve is allowed
+
+        Args:
+            for_close (bool): If True, check if closing the valve is allowed. Default is False.
+        Returns:
+            bool: True if running is allowed, False otherwise.
+        """
+        # Closing the valve is always allowed
+        if for_close:
+            return True
+        return self.locks._run_allowed()
 
     def _run_open_vlv(self):
         self.attributes['Ctrl'].set_value(True)
@@ -672,9 +765,9 @@ class BinVlv(SUCActiveElement):
         if self.attributes['CloseFbkCalc']:
             self.attributes['CloseFbk'].set_value(True)
 
-    def _reset_vlv(self):
-        if self.attributes['ProtEn'].value and self.attributes['Protect'].value == 0:
-            self.attributes['Protect'].set_value(True)
+    def reset_vlv(self):
+        if self.locks.attributes['ProtEn'].value and self.locks.attributes['Protect'].value == 0:
+            self.locks.set_protect(True, reset=True)
 
         if self.attributes['SafePosEn'].value:
             self.attributes['SafePosAct'].set_value(False)
@@ -689,41 +782,21 @@ class BinVlv(SUCActiveElement):
     def set_open_fbk(self, value: bool):
         if not self.attributes['OpenFbkCalc'].value:
             self.attributes['OpenFbk'].set_value(value)
-            logging.debug('OpenFbk set to %s' % value)
+            _logger.debug('OpenFbk set to %s' % value)
 
     def set_close_fbk(self, value: bool):
         if not self.attributes['CloseFbkCalc'].value:
             self.attributes['CloseFbk'].set_value(value)
-            logging.debug('CloseFbk set to %s' % value)
-
-    def set_permit(self, value: bool):
-        if not self.attributes['PermEn'].value:
-            value = True
-        self.attributes['Permit'].set_value(value)
-        logging.debug('Permit set to %s' % value)
-        self.attributes['SafePosAct'].set_value(False)
-
-    def set_interlock(self, value: bool):
-        if not self.attributes['IntlEn'].value:
-            value = True
-        self.attributes['Interlock'].set_value(value)
-        logging.debug('Interlock set to %s' % value)
-        self._expect_save_pos()
-
-    def set_protect(self, value: bool):
-        if not self.attributes['ProtEn'].value:
-            value = True
-        if value:
-            self._reset_vlv()
-        self.attributes['Protect'].set_value(value)
-        logging.debug('Protect set to %s' % value)
-        self._expect_save_pos()
+            _logger.debug('CloseFbk set to %s' % value)
 
     def get_open_fbk(self):
         return self.attributes['OpenFbk'].value
 
     def get_close_fbk(self):
         return self.attributes['CloseFbk'].value
+
+    def get_ctrl(self):
+        return self.attributes['Ctrl'].value
 
 
 class MonBinVlvValues:
@@ -803,14 +876,15 @@ class MonBinVlv(BinVlv):
         """
         while True:
             if self.monitored_values.stop_event_lock.is_set():
-                logging.debug('static monitoring stopped')
+                _logger.debug('static monitoring stopped')
                 break
-            states, control_signals = self.compare_states_control_signals(self.attributes['MonStatTi'].value)
+            states, control_signals = self.compare_states_control_signals(
+                self.attributes['MonStatTi'].value)
 
             if not all(states):  # if the states of valve changed
                 if all(control_signals):  # but the control signals did not change
                     self.attributes['MonStatErr'].set_value(True)
-                    logging.debug('Static error set to True')
+                    _logger.debug('Static error set to True')
                     self._handle_monitored_error()
 
     def monitor_dynamic_error(self):
@@ -819,23 +893,24 @@ class MonBinVlv(BinVlv):
         """
         while True:
             if self.monitored_values.stop_event_lock.is_set():
-                logging.debug('dynamic monitoring stopped')
+                _logger.debug('dynamic monitoring stopped')
                 break
-            states, control_signals = self.compare_states_control_signals(self.attributes['MonDynTi'].value)
+            states, control_signals = self.compare_states_control_signals(
+                self.attributes['MonDynTi'].value)
 
             if all(states):  # if the states of valve did not changed
                 if not all(control_signals):  # but a control command is executed
                     self.attributes['MonDynErr'].set_value(True)
-                    logging.debug('Dynamic error set to True')
+                    _logger.debug('Dynamic error set to True')
                     self._handle_monitored_error()
 
     def _handle_monitored_error(self):
         if self.attributes['MonSafePos']:
-            logging.debug('set valve to safety position')
+            _logger.debug('set valve to safety position')
             if self.attributes['SafePosEn'].value:
                 self._go_safe_pos()
             else:
-                logging.debug('Device has no safe position')
+                _logger.debug('Device has no safe position')
             self.attributes['SafePosAct'].set_value(True)
 
     def start_monitor(self):
@@ -845,13 +920,13 @@ class MonBinVlv(BinVlv):
         if self.attributes['MonEn'].value:
             self.monitor_static_thread = threading.Thread(target=self.monitor_static_error)
             self.monitor_static_thread.start()
-            logging.debug('static monitoring start')
+            _logger.debug('static monitoring start')
             self.monitor_dynamic_thread = threading.Thread(target=self.monitor_dynamic_error)
             self.monitor_dynamic_thread.start()
-            logging.debug('dynamic monitoring start')
+            _logger.debug('dynamic monitoring start')
 
     def set_open_aut(self, value: bool):
-        logging.debug('OpenAut set to %s' % value)
+        _logger.debug('OpenAut set to %s' % value)
         if self.op_src_mode.attributes['StateAutAct'].value:
             if value and self._run_allowed():
                 if self.attributes['MonEn'].value:
@@ -867,20 +942,20 @@ class MonBinVlv(BinVlv):
                     self.monitored_values.lock.acquire()
                     self.monitored_values.close_aut = value
                     self.monitored_values.lock.release()
-                logging.debug('CloseAut set to %s' % value)
+                _logger.debug('CloseAut set to %s' % value)
                 self._run_close_vlv()
 
     def set_reset_aut(self, value: bool):
-        logging.debug('ResetAut set to %s' % value)
+        _logger.debug('ResetAut set to %s' % value)
         if self.op_src_mode.attributes['StateAutAct'].value and value:
             if self.attributes['MonEn'].value:
                 self.monitored_values.lock.acquire()
                 self.monitored_values.reset_aut = value
                 self.monitored_values.lock.release()
-            self._reset_vlv()
+            self.reset_vlv()
 
     def set_open_op(self, value: bool):
-        logging.debug('OpenOp set to %s' % value)
+        _logger.debug('OpenOp set to %s' % value)
         if self.op_src_mode.attributes['StateOpAct'].value:
             if value and self._run_allowed():
                 if self.attributes['MonEn'].value:
@@ -888,10 +963,10 @@ class MonBinVlv(BinVlv):
                     self.monitored_values.open_op = value
                     self.monitored_values.lock.release()
                 self._run_open_vlv()
-                self.attributes['OpenOp'].value = False
+                self.attributes['OpenOp'].set_value(False)
 
     def set_close_op(self, value: bool):
-        logging.debug('CloseOp set to %s' % value)
+        _logger.debug('CloseOp set to %s' % value)
         if self.op_src_mode.attributes['StateOpAct'].value:
             if value and self._run_allowed():
                 if self.attributes['MonEn'].value:
@@ -899,16 +974,16 @@ class MonBinVlv(BinVlv):
                     self.monitored_values.close_op = value
                     self.monitored_values.lock.release()
                 self._run_close_vlv()
-                self.attributes['CloseOp'].value = False
+                self.attributes['CloseOp'].set_value(False)
 
-    def set_reset_op(self, value: bool):
-        logging.debug('ResetOp set to %s' % value)
+    def _set_reset_op(self, value: bool):
+        _logger.debug('ResetOp set to %s' % value)
         if self.op_src_mode.attributes['StateOpAct'].value and value:
             if self.attributes['MonEn'].value:
                 self.monitored_values.lock.acquire()
                 self.monitored_values.reset_op = value
                 self.monitored_values.lock.release()
-            self._reset_vlv()
+            self.reset_vlv()
             self.attributes['ResetOp'].set_value(False)
 
     def set_stop_monitor(self):
@@ -920,7 +995,9 @@ class BinDrv(SUCActiveElement):
                  rev_en=False, perm_en=False, intl_en=False, prot_en=False):
         super().__init__(tag_name, tag_description)
 
-        self.op_src_mode = OperationSourceModeActiveElements()
+        self.op_src_mode = OperationMode()
+
+        self.locks = Locks(perm_en, intl_en, prot_en, self._expect_save_pos)
 
         self.rev_fbk_calc = rev_fbk_calc
         self.fwd_fbk_calc = fwd_fbk_calc
@@ -928,12 +1005,10 @@ class BinDrv(SUCActiveElement):
         self.safe_pos = safe_pos
         self.fwd_en = fwd_en
         self.rev_en = rev_en
-        self.perm_en = perm_en
-        self.intl_en = intl_en
-        self.prot_en = prot_en
 
         self._add_attribute(Attribute('SafePos', bool, init_value=safe_pos))
-        self._add_attribute(Attribute('SafePosAct', bool, init_value=False))  # default value should be true?
+        self._add_attribute(Attribute('SafePosAct', bool, init_value=False)
+                            )  # default value should be true?
         self._add_attribute(Attribute('FwdEn', bool, init_value=fwd_en))
         self._add_attribute(Attribute('RevEn', bool, init_value=rev_en))
         self._add_attribute(Attribute('StopOp', bool, init_value=0, sub_cb=self.set_stop_op))
@@ -949,13 +1024,7 @@ class BinDrv(SUCActiveElement):
         self._add_attribute(Attribute('FwdFbkCalc', bool, init_value=fwd_fbk_calc))
         self._add_attribute(Attribute('FwdFbk', bool, init_value=False))
         self._add_attribute(Attribute('Trip', bool, init_value=True))
-        self._add_attribute(Attribute('PermEn', bool, init_value=perm_en))
-        self._add_attribute(Attribute('Permit', bool, init_value=0))
-        self._add_attribute(Attribute('IntlEn', bool, init_value=intl_en))
-        self._add_attribute(Attribute('Interlock', bool, init_value=0))
-        self._add_attribute(Attribute('ProtEn', bool, init_value=prot_en))
-        self._add_attribute(Attribute('Protect', bool, init_value=0))
-        self._add_attribute(Attribute('ResetOp', bool, init_value=0, sub_cb=self.set_reset_op))
+        self._add_attribute(Attribute('ResetOp', bool, init_value=0, sub_cb=self._set_reset_op))
         self._add_attribute(Attribute('ResetAut', bool, init_value=0, sub_cb=self.set_reset_aut))
 
     def _expect_save_pos(self):
@@ -972,67 +1041,49 @@ class BinDrv(SUCActiveElement):
             self._stop_drv()
 
     def _run_allowed(self):
-        if self.attributes['PermEn'].value and self.attributes['Permit'].value == 0:
-            logging.debug('Permission is not given')
-            return False
-        if self.attributes['IntlEn'].value and self.attributes['Interlock'].value == 0:
-            logging.debug('Interlock is active')
-            return False
-        if self.attributes['ProtEn'].value and self.attributes['Protect'].value == 0:
-            logging.debug('Protect is active')
+        if not self.locks._run_allowed():
             return False
         if not self.attributes['Trip'].value:
-            logging.debug('tripped')
+            _logger.debug('tripped')
             return False
         return True
 
     def set_fwd_op(self, value: bool):
-        logging.debug('FwdOp set to %s' % value)
+        _logger.debug('FwdOp set to %s' % value)
         if self.op_src_mode.attributes['StateOpAct'].value and self.fwd_en:
             if value and self._run_allowed():
                 self._run_fwd_drv()
-                self.attributes['FwdOp'].value = False
+                self.attributes['FwdOp'].set_value(False)
 
     def set_rev_op(self, value: bool):
-        logging.debug('RevOp set to %s' % value)
+        _logger.debug('RevOp set to %s' % value)
         if self.op_src_mode.attributes['StateOpAct'].value and self.rev_en:
             if value and self._run_allowed():
                 self._run_rev_drv()
-                self.attributes['RevOp'].value = False
+                self.attributes['RevOp'].set_value(False)
 
     def set_stop_op(self, value: bool):
-        logging.debug('StopOp set to %s' % value)
+        _logger.debug('StopOp set to %s' % value)
         if self.op_src_mode.attributes['StateOpAct'].value and value:
             self._stop_drv()
             self.attributes['StopOp'].set_value(False)
 
-    def set_reset_op(self, value: bool):
-        logging.debug('ResetOp set to %s' % value)
-        if self.op_src_mode.attributes['StateOpAct'].value and value:
-            self._reset_drv()
-            self.attributes['ResetOp'].set_value(False)
-
     def set_fwd_aut(self, value: bool):
-        logging.debug('FwdAut set to %s' % value)
+        _logger.debug('FwdAut set to %s' % value)
         if self.op_src_mode.attributes['StateAutAct'].value and self.fwd_en:
             if value and self._run_allowed():
                 self._run_fwd_drv()
 
     def set_rev_aut(self, value: bool):
-        logging.debug('RevAut set to %s' % value)
+        _logger.debug('RevAut set to %s' % value)
         if self.op_src_mode.attributes['StateAutAct'].value and self.rev_en:
             if value and self._run_allowed():
                 self._run_rev_drv()
 
     def set_stop_aut(self, value: bool):
-        logging.debug('StopAut set to %s' % value)
+        _logger.debug('StopAut set to %s' % value)
         if self.op_src_mode.attributes['StateAutAct'].value and value:
             self._stop_drv()
-
-    def set_reset_aut(self, value: bool):
-        logging.debug('ResetAut set to %s' % value)
-        if self.op_src_mode.attributes['StateAutAct'].value and value:
-            self._reset_drv()
 
     def _run_fwd_drv(self):
         self.attributes['FwdCtrl'].set_value(True)
@@ -1059,47 +1110,24 @@ class BinDrv(SUCActiveElement):
             self.attributes['RevFbk'].set_value(False)
 
     def _reset_drv(self):
-        if self.attributes['ProtEn'].value and self.attributes['Protect'].value == 0:
-            self.attributes['Protect'].set_value(True)
+        if self.locks.attributes['ProtEn'].value and self.locks.attributes['Protect'].value == 0:
+            self.locks.set_protect(True, reset=True)
             self.attributes['SafePosAct'].set_value(False)
         self._stop_drv()
 
     def set_rev_fbk(self, value: bool):
         if not self.attributes['RevFbkCalc'].value:
             self.attributes['RevFbk'].set_value(value)
-            logging.debug('RevFbk set to %s' % value)
+            _logger.debug('RevFbk set to %s' % value)
 
     def set_fwd_fbk(self, value: bool):
         if not self.attributes['FwdFbkCalc'].value:
             self.attributes['FwdFbk'].set_value(value)
-            logging.debug('FwdFbk set to %s' % value)
+            _logger.debug('FwdFbk set to %s' % value)
 
     def set_trip(self, value: bool):
         self.attributes['Trip'].set_value(value)
-        logging.debug('Trip set to %s' % value)
-        self._expect_save_pos()
-
-    def set_permit(self, value: bool):
-        if not self.attributes['PermEn'].value:
-            value = True
-        self.attributes['Permit'].set_value(value)
-        logging.debug('Permit set to %s' % value)
-        self.attributes['SafePosAct'].set_value(False)
-
-    def set_interlock(self, value: bool):
-        if not self.attributes['IntlEn'].value:
-            value = True
-        self.attributes['Interlock'].set_value(value)
-        logging.debug('Interlock set to %s' % value)
-        self._expect_save_pos()
-
-    def set_protect(self, value: bool):
-        if not self.attributes['ProtEn'].value:
-            value = True
-        if value:
-            self._reset_drv()
-        self.attributes['Protect'].set_value(value)
-        logging.debug('Protect set to %s' % value)
+        _logger.debug('Trip set to %s' % value)
         self._expect_save_pos()
 
     def get_fwd_fbk(self):
@@ -1187,31 +1215,33 @@ class MonBinDrv(BinDrv):
     def monitor_static_error(self):
         while True:
             if self.monitored_values.stop_event_lock.is_set():
-                logging.debug('static monitoring stopped')
+                _logger.debug('static monitoring stopped')
                 break
-            states, control_signals = self.compare_states_control_signals(self.attributes['MonStatTi'].value)
+            states, control_signals = self.compare_states_control_signals(
+                self.attributes['MonStatTi'].value)
 
             if not all(states):
                 if all(control_signals):
                     self.attributes['MonStatErr'].set_value(True)
-                    logging.debug('Static error set to True')
+                    _logger.debug('Static error set to True')
                     self._handle_monitored_error()
 
     def monitor_dynamic_error(self):
         while True:
             if self.monitored_values.stop_event_lock.is_set():
-                logging.debug('dynamic monitoring stopped')
+                _logger.debug('dynamic monitoring stopped')
                 break
-            states, control_signals = self.compare_states_control_signals(self.attributes['MonDynTi'].value)
+            states, control_signals = self.compare_states_control_signals(
+                self.attributes['MonDynTi'].value)
 
             if all(states):
                 if not all(control_signals):
                     self.attributes['MonDynErr'].set_value(True)
-                    logging.debug('Dynamic error set to True')
+                    _logger.debug('Dynamic error set to True')
                     self._handle_monitored_error()
 
     def _handle_monitored_error(self):
-        logging.debug('set valve to safety position')
+        _logger.debug('set valve to safety position')
         self._go_safe_pos()
         self.attributes['SafePosAct'].set_value(True)
 
@@ -1219,13 +1249,13 @@ class MonBinDrv(BinDrv):
         if self.attributes['MonEn'].value:
             self.monitor_static_thread = threading.Thread(target=self.monitor_static_error)
             self.monitor_static_thread.start()
-            logging.debug('static monitoring start')
+            _logger.debug('static monitoring start')
             self.monitor_dynamic_thread = threading.Thread(target=self.monitor_dynamic_error)
             self.monitor_dynamic_thread.start()
-            logging.debug('dynamic monitoring start')
+            _logger.debug('dynamic monitoring start')
 
     def set_fwd_op(self, value: bool):
-        logging.debug('FwdOp set to %s' % value)
+        _logger.debug('FwdOp set to %s' % value)
         if self.op_src_mode.attributes['StateOpAct'].value and self.fwd_en:
             if value and self._run_allowed():
                 self._run_fwd_drv()
@@ -1233,10 +1263,10 @@ class MonBinDrv(BinDrv):
                     self.monitored_values.lock.acquire()
                     self.monitored_values.fwd_op = value
                     self.monitored_values.lock.release()
-                self.attributes['FwdOp'].value = False
+                self.attributes['FwdOp'].set_value(False)
 
     def set_rev_op(self, value: bool):
-        logging.debug('RevOp set to %s' % value)
+        _logger.debug('RevOp set to %s' % value)
         if self.op_src_mode.attributes['StateOpAct'].value and self.rev_en:
             if value and self._run_allowed():
 
@@ -1245,10 +1275,10 @@ class MonBinDrv(BinDrv):
                     self.monitored_values.rev_op = value
                     self.monitored_values.lock.release()
                 self._run_rev_drv()
-                self.attributes['RevOp'].value = False
+                self.attributes['RevOp'].set_value(False)
 
     def set_stop_op(self, value: bool):
-        logging.debug('StopOp set to %s' % value)
+        _logger.debug('StopOp set to %s' % value)
         if self.op_src_mode.attributes['StateOpAct'].value and value:
             if self.attributes['MonEn'].value:
                 self.monitored_values.lock.acquire()
@@ -1257,8 +1287,8 @@ class MonBinDrv(BinDrv):
             self._stop_drv()
             self.attributes['StopOp'].set_value(False)
 
-    def set_reset_op(self, value: bool):
-        logging.debug('ResetOp set to %s' % value)
+    def _set_reset_op(self, value: bool):
+        _logger.debug('ResetOp set to %s' % value)
         if self.op_src_mode.attributes['StateOpAct'].value and value:
             if self.attributes['MonEn'].value:
                 self.monitored_values.lock.acquire()
@@ -1268,7 +1298,7 @@ class MonBinDrv(BinDrv):
             self.attributes['ResetOp'].set_value(False)
 
     def set_fwd_aut(self, value: bool):
-        logging.debug('FwdAut set to %s' % value)
+        _logger.debug('FwdAut set to %s' % value)
         if self.op_src_mode.attributes['StateAutAct'].value and self.fwd_en:
             if value and self._run_allowed():
                 if self.attributes['MonEn'].value:
@@ -1278,7 +1308,7 @@ class MonBinDrv(BinDrv):
                 self._run_fwd_drv()
 
     def set_rev_aut(self, value: bool):
-        logging.debug('RevAut set to %s' % value)
+        _logger.debug('RevAut set to %s' % value)
         if self.op_src_mode.attributes['StateAutAct'].value and self.rev_en:
             if value and self._run_allowed():
                 if self.attributes['MonEn'].value:
@@ -1288,7 +1318,7 @@ class MonBinDrv(BinDrv):
                 self._run_rev_drv()
 
     def set_stop_aut(self, value: bool):
-        logging.debug('StopAut set to %s' % value)
+        _logger.debug('StopAut set to %s' % value)
         if self.op_src_mode.attributes['StateAutAct'].value and value:
             if self.attributes['MonEn'].value:
                 self.monitored_values.lock.acquire()
@@ -1297,7 +1327,7 @@ class MonBinDrv(BinDrv):
             self._stop_drv()
 
     def set_reset_aut(self, value: bool):
-        logging.debug('ResetAut set to %s' % value)
+        _logger.debug('ResetAut set to %s' % value)
         if self.op_src_mode.attributes['StateAutAct'].value and value:
             if self.attributes['MonEn'].value:
                 self.monitored_values.lock.acquire()
@@ -1319,9 +1349,11 @@ class AnaDrv(SUCActiveElement):
         """
         Analog Drive (AnaDrv). Parameter names correspond attribute names in VDI/VDE/NAMUR 2658.
         """
-        super().__init__(tag_name, tag_description)
+        super().__init__(tag_name, tag_description, perm_en, intl_en, prot_en)
 
-        self.op_src_mode = OperationSourceModeActiveElements()
+        self.op_src_mode = OperationSourceModeElement()
+
+        self.locks = Locks(perm_en, intl_en, prot_en, self._expect_save_pos)
 
         self.rpm_min = rpm_min
         self.rpm_max = rpm_max
@@ -1335,9 +1367,6 @@ class AnaDrv(SUCActiveElement):
         self.safe_pos = safe_pos
         self.fwd_en = fwd_en
         self.rev_en = rev_en
-        self.perm_en = perm_en
-        self.intl_en = intl_en
-        self.prot_en = prot_en
 
         self._add_attribute(Attribute('SafePos', bool, init_value=safe_pos))
         self._add_attribute(Attribute('SafePosAct', bool, init_value=True))
@@ -1367,13 +1396,7 @@ class AnaDrv(SUCActiveElement):
         self._add_attribute(Attribute('RpmFbkCalc', bool, init_value=rpm_fbk_calc))
         self._add_attribute(Attribute('RpmFbk', float, init_value=rpm_min))
         self._add_attribute(Attribute('Trip', bool, init_value=True))
-        self._add_attribute(Attribute('PermEn', bool, init_value=perm_en))
-        self._add_attribute(Attribute('Permit', bool, init_value=0))
-        self._add_attribute(Attribute('IntlEn', bool, init_value=intl_en))
-        self._add_attribute(Attribute('Interlock', bool, init_value=0))
-        self._add_attribute(Attribute('ProtEn', bool, init_value=prot_en))
-        self._add_attribute(Attribute('Protect', bool, init_value=0))
-        self._add_attribute(Attribute('ResetOp', bool, init_value=0, sub_cb=self.set_reset_op))
+        self._add_attribute(Attribute('ResetOp', bool, init_value=0, sub_cb=self._set_reset_op))
         self._add_attribute(Attribute('ResetAut', bool, init_value=0, sub_cb=self.set_reset_aut))
 
     def _expect_save_pos(self):
@@ -1390,65 +1413,58 @@ class AnaDrv(SUCActiveElement):
             self._stop_drv()
 
     def _run_allowed(self):
-        if self.attributes['PermEn'].value and self.attributes['Permit'].value == 0:
-            logging.debug('Permission is not given')
-            return False
-        if self.attributes['IntlEn'].value and self.attributes['Interlock'].value == 0:
-            logging.debug('Interlock is active')
-            return False
-        if self.attributes['ProtEn'].value and self.attributes['Protect'].value == 0:
-            logging.debug('Protect is active')
+        if not self.locks._run_allowed():
             return False
         if not self.attributes['Trip'].value:
-            logging.debug('Drive protection triggered')
+            _logger.debug('Drive protection triggered')
             return False
         return True
 
     def set_fwd_op(self, value: bool):
-        logging.debug('FwdOp set to %s' % value)
+        _logger.debug('FwdOp set to %s' % value)
         if self.op_src_mode.attributes['StateOpAct'].value and self.fwd_en:
             if value and self._run_allowed():
                 self._run_fwd_drv()
-                self.attributes['FwdOp'].value = False
+                self.attributes['FwdOp'].set_value(False)
 
     def set_rev_op(self, value: bool):
-        logging.debug('RevOp set to %s' % value)
+        _logger.debug('RevOp set to %s' % value)
         if self.op_src_mode.attributes['StateOpAct'].value and self.rev_en:
             if value and self._run_allowed():
                 self._run_rev_drv()
-                self.attributes['RevOp'].value = False
+                self.attributes['RevOp'].set_value(False)
 
     def set_stop_op(self, value: bool):
-        logging.debug('StopOp set to %s' % value)
+        _logger.debug('StopOp set to %s' % value)
         if self.op_src_mode.attributes['StateOpAct'].value and value:
             self._stop_drv()
             self.attributes['StopOp'].set_value(False)
 
-    def set_reset_op(self, value: bool):
-        logging.debug('ResetOp set to %s' % value)
+    def _set_reset_op(self, value: bool):
+        _logger.debug('ResetOp set to %s' % value)
         if self.op_src_mode.attributes['StateOpAct'].value and value:
             self._reset_drv()
             self.attributes['ResetOp'].set_value(False)
 
     def set_fwd_aut(self, value: bool):
-        logging.debug('FwdAut set to %s' % value)
+        _logger.debug('FwdAut set to %s' % value)
         if self.op_src_mode.attributes['StateAutAct'].value and self.fwd_en:
             if value and self._run_allowed():
                 self._run_fwd_drv()
 
     def set_rev_aut(self, value: bool):
-        logging.debug('RevAut set to %s' % value)
+        _logger.debug('RevAut set to %s' % value)
         if self.op_src_mode.attributes['StateAutAct'].value and self.rev_en:
             if value and self._run_allowed():
                 self._run_rev_drv()
 
     def set_stop_aut(self, value: bool):
-        logging.debug('StopAut set to %s' % value)
+        _logger.debug('StopAut set to %s' % value)
         if self.op_src_mode.attributes['StateAutAct'].value and value:
             self._stop_drv()
 
     def set_reset_aut(self, value: bool):
-        logging.debug('ResetAut set to %s' % value)
+        _logger.debug('ResetAut set to %s' % value)
         if self.op_src_mode.attributes['StateAutAct'].value and value:
             self._reset_drv()
 
@@ -1477,18 +1493,18 @@ class AnaDrv(SUCActiveElement):
             self.attributes['RevFbk'].set_value(False)
 
     def _reset_drv(self):
-        if self.attributes['ProtEn'].value and self.attributes['Protect'].value == 0:
-            self.attributes['Protect'].set_value(True)
+        if self.locks.attributes['ProtEn'].value and self.locks.attributes['Protect'].value == 0:
+            self.locks.set_protect(True, reset=True)
             self.attributes['SafePosAct'].set_value(False)
         self._stop_drv()
 
     def set_rpm_int(self, value: float):
-        logging.debug('RpmInt set to %s' % value)
+        _logger.debug('RpmInt set to %s' % value)
         if self.op_src_mode.attributes['SrcIntAct'].value:
             self._set_rpm(value)
 
     def set_rpm_man(self, value: float):
-        logging.debug('RpmIntMan set to %s' % value)
+        _logger.debug('RpmIntMan set to %s' % value)
         if self.op_src_mode.attributes['SrcManAct'].value:
             self._set_rpm(value)
 
@@ -1509,59 +1525,36 @@ class AnaDrv(SUCActiveElement):
     def _set_rpm(self, value: float):
         if self.valid_value(value):
             self.attributes['Rpm'].set_value(value)
-            logging.debug('Rpm set to %s' % value)
+            _logger.debug('Rpm set to %s' % value)
             if self.attributes['RpmFbkCalc'].value:
                 self.attributes['RpmFbk'].set_value(value)
         else:
-            logging.debug('Rpm cannot be set to %s (out of range)' % value)
+            _logger.debug('Rpm cannot be set to %s (out of range)' % value)
 
     def set_rpm_rbk(self, value: float):
         corr_value = self._correct_value(value)
         self.attributes['RpmRbk'].set_value(corr_value)
-        logging.debug('RpmRbk set to %s' % corr_value)
+        _logger.debug('RpmRbk set to %s' % corr_value)
 
     def set_rpm_fbk(self, value: float):
         if not self.attributes['RpmFbkCalc'].value:
             corr_value = self._correct_value(value)
             self.attributes['RpmFbk'].set_value(corr_value)
-            logging.debug('RpmFbk set to %s' % corr_value)
+            _logger.debug('RpmFbk set to %s' % corr_value)
 
     def set_rev_fbk(self, value: bool):
         if not self.attributes['RevFbkCalc'].value:
             self.attributes['RevFbk'].set_value(value)
-            logging.debug('RevFbk set to %s' % value)
+            _logger.debug('RevFbk set to %s' % value)
 
     def set_fwd_fbk(self, value: bool):
         if not self.attributes['FwdFbkCalc'].value:
             self.attributes['FwdFbk'].set_value(value)
-            logging.debug('FwdFbk set to %s' % value)
+            _logger.debug('FwdFbk set to %s' % value)
 
     def set_trip(self, value: bool):
         self.attributes['Trip'].set_value(value)
-        logging.debug('Trip set to %s' % value)
-        self._expect_save_pos()
-
-    def set_permit(self, value: bool):
-        if not self.attributes['PermEn'].value:
-            value = True
-        self.attributes['Permit'].set_value(value)
-        logging.debug('Permit set to %s' % value)
-        self._expect_save_pos()
-
-    def set_interlock(self, value: bool):
-        if not self.attributes['IntlEn'].value:
-            value = True
-        self.attributes['Interlock'].set_value(value)
-        logging.debug('Interlock set to %s' % value)
-        self._expect_save_pos()
-
-    def set_protect(self, value: bool):
-        if not self.attributes['ProtEn'].value:
-            value = True
-        if value:
-            self._reset_drv()
-        self.attributes['Protect'].set_value(value)
-        logging.debug('Protect set to %s' % value)
+        _logger.debug('Trip set to %s' % value)
         self._expect_save_pos()
 
     def get_rpm(self):
@@ -1675,38 +1668,40 @@ class MonAnaDrv(AnaDrv):
     def monitor_static_error(self):
         while True:
             if self.monitored_values.stop_event_lock.is_set():
-                logging.debug('static monitoring stopped')
+                _logger.debug('static monitoring stopped')
                 break
-            states, control_signals = self.compare_states_control_signals(self.attributes['MonStatTi'].value)
+            states, control_signals = self.compare_states_control_signals(
+                self.attributes['MonStatTi'].value)
 
             if not all(states):
                 if all(control_signals):
                     self.attributes['MonStatErr'].set_value(True)
-                    logging.debug('Static error set to True')
+                    _logger.debug('Static error set to True')
                     self._handle_monitored_error()
 
     def monitor_dynamic_error(self):
         while True:
             if self.monitored_values.stop_event_lock.is_set():
-                logging.debug('dynamic monitoring stopped')
+                _logger.debug('dynamic monitoring stopped')
                 break
-            states, control_signals = self.compare_states_control_signals(self.attributes['MonDynTi'].value)
+            states, control_signals = self.compare_states_control_signals(
+                self.attributes['MonDynTi'].value)
 
             if all(states):
                 if not all(control_signals):
                     self.attributes['MonDynErr'].set_value(True)
-                    logging.debug('Dynamic error set to True')
+                    _logger.debug('Dynamic error set to True')
                     self._handle_monitored_error()
 
     def monitor_rpm_error(self):
         while True:
             if self.monitored_values.stop_event_lock.is_set():
-                logging.debug('rpm monitoring stopped')
+                _logger.debug('rpm monitoring stopped')
                 break
             rpm_error = self.monitored_values.rpm - self.attributes['RpmFbk'].value
             if rpm_error:
                 self.attributes['RpmErr'].set_value(rpm_error)
-                logging.debug(f'Rpm error set to {rpm_error}')
+                _logger.debug(f'Rpm error set to {rpm_error}')
                 self._handle_monitored_error()
 
             sleep(0.01)
@@ -1714,31 +1709,31 @@ class MonAnaDrv(AnaDrv):
     def monitor_rpm_high_limit(self):
         while True:
             if self.monitored_values.stop_event_lock.is_set():
-                logging.debug('rpm high limit monitoring stopped')
+                _logger.debug('rpm high limit monitoring stopped')
                 break
             self.monitored_values.lock.acquire()
             high_limit_alarm = self.attributes['RpmFbk'].value > self.attributes['RpmAHLim'].value
             self.monitored_values.lock.release()
             if high_limit_alarm:
                 self.attributes['RpmAHAct'].set_value(True)
-                logging.debug('Rpm limit high set to True')
+                _logger.debug('Rpm limit high set to True')
             sleep(0.01)
 
     def monitor_rpm_low_limit(self):
         while True:
             if self.monitored_values.stop_event_lock.is_set():
-                logging.debug('rpm low limit monitoring stopped')
+                _logger.debug('rpm low limit monitoring stopped')
                 break
             self.monitored_values.lock.acquire()
             low_limit_alarm = self.attributes['RpmFbk'].value < self.attributes['RpmALLim'].value
             self.monitored_values.lock.release()
             if low_limit_alarm:
                 self.attributes['RpmALAct'].set_value(True)
-                logging.debug('Rpm limit low set to True')
+                _logger.debug('Rpm limit low set to True')
             sleep(0.01)
 
     def _handle_monitored_error(self):
-        logging.debug('set valve to safety position')
+        _logger.debug('set valve to safety position')
         self._go_save_pos()
         self.attributes['SafePosAct'].set_value(True)
 
@@ -1746,28 +1741,29 @@ class MonAnaDrv(AnaDrv):
         if self.attributes['MonEn'].value:
             self.monitor_static_thread = threading.Thread(target=self.monitor_static_error)
             self.monitor_static_thread.start()
-            logging.debug('static monitoring start')
+            _logger.debug('static monitoring start')
 
             self.monitor_dynamic_thread = threading.Thread(target=self.monitor_dynamic_error)
             self.monitor_dynamic_thread.start()
-            logging.debug('dynamic monitoring start')
+            _logger.debug('dynamic monitoring start')
 
             self.monitor_rpm_error_thread = threading.Thread(target=self.monitor_rpm_error)
             self.monitor_rpm_error_thread.start()
-            logging.debug('rpm error monitoring start')
+            _logger.debug('rpm error monitoring start')
 
         if self.attributes['RpmAHEn'].value:
-            self.monitor_rpm_limit_high_thread = threading.Thread(target=self.monitor_rpm_high_limit)
+            self.monitor_rpm_limit_high_thread = threading.Thread(
+                target=self.monitor_rpm_high_limit)
             self.monitor_rpm_limit_high_thread.start()
-            logging.debug('rpm high limit monitoring start')
+            _logger.debug('rpm high limit monitoring start')
 
         if self.attributes['RpmALEn'].value:
             self.monitor_rpm_limit_low_thread = threading.Thread(target=self.monitor_rpm_low_limit)
             self.monitor_rpm_limit_low_thread.start()
-            logging.debug('rpm low limit monitoring start')
+            _logger.debug('rpm low limit monitoring start')
 
     def set_fwd_op(self, value: bool):
-        logging.debug('FwdOp set to %s' % value)
+        _logger.debug('FwdOp set to %s' % value)
         if self.op_src_mode.attributes['StateOpAct'].value and self.fwd_en:
             if value and self._run_allowed():
                 self._run_fwd_drv()
@@ -1775,10 +1771,10 @@ class MonAnaDrv(AnaDrv):
                     self.monitored_values.lock.acquire()
                     self.monitored_values.fwd_op = value
                     self.monitored_values.lock.release()
-                self.attributes['FwdOp'].value = False
+                self.attributes['FwdOp'].set_value(False)
 
     def set_rev_op(self, value: bool):
-        logging.debug('RevOp set to %s' % value)
+        _logger.debug('RevOp set to %s' % value)
         if self.op_src_mode.attributes['StateOpAct'].value and self.rev_en:
             if value and self._run_allowed():
 
@@ -1787,10 +1783,10 @@ class MonAnaDrv(AnaDrv):
                     self.monitored_values.rev_op = value
                     self.monitored_values.lock.release()
                 self._run_rev_drv()
-                self.attributes['RevOp'].value = False
+                self.attributes['RevOp'].set_value(False)
 
     def set_stop_op(self, value: bool):
-        logging.debug('StopOp set to %s' % value)
+        _logger.debug('StopOp set to %s' % value)
         if self.op_src_mode.attributes['StateOpAct'].value and value:
             if self.attributes['MonEn'].value:
                 self.monitored_values.lock.acquire()
@@ -1799,8 +1795,8 @@ class MonAnaDrv(AnaDrv):
             self._stop_drv()
             self.attributes['StopOp'].set_value(False)
 
-    def set_reset_op(self, value: bool):
-        logging.debug('ResetOp set to %s' % value)
+    def _set_reset_op(self, value: bool):
+        _logger.debug('ResetOp set to %s' % value)
         if self.op_src_mode.attributes['StateOpAct'].value and value:
             if self.attributes['MonEn'].value:
                 self.monitored_values.lock.acquire()
@@ -1810,7 +1806,7 @@ class MonAnaDrv(AnaDrv):
             self.attributes['ResetOp'].set_value(False)
 
     def set_fwd_aut(self, value: bool):
-        logging.debug('FwdAut set to %s' % value)
+        _logger.debug('FwdAut set to %s' % value)
         if self.op_src_mode.attributes['StateAutAct'].value and self.fwd_en:
             if value and self._run_allowed():
                 if self.attributes['MonEn'].value:
@@ -1820,7 +1816,7 @@ class MonAnaDrv(AnaDrv):
                 self._run_fwd_drv()
 
     def set_rev_aut(self, value: bool):
-        logging.debug('RevAut set to %s' % value)
+        _logger.debug('RevAut set to %s' % value)
         if self.op_src_mode.attributes['StateAutAct'].value and self.rev_en:
             if value and self._run_allowed():
                 if self.attributes['MonEn'].value:
@@ -1830,7 +1826,7 @@ class MonAnaDrv(AnaDrv):
                 self._run_rev_drv()
 
     def set_stop_aut(self, value: bool):
-        logging.debug('StopAut set to %s' % value)
+        _logger.debug('StopAut set to %s' % value)
         if self.op_src_mode.attributes['StateAutAct'].value and value:
             if self.attributes['MonEn'].value:
                 self.monitored_values.lock.acquire()
@@ -1839,7 +1835,7 @@ class MonAnaDrv(AnaDrv):
             self._stop_drv()
 
     def set_reset_aut(self, value: bool):
-        logging.debug('ResetAut set to %s' % value)
+        _logger.debug('ResetAut set to %s' % value)
         if self.op_src_mode.attributes['StateAutAct'].value and value:
             if self.attributes['MonEn'].value:
                 self.monitored_values.lock.acquire()
@@ -1854,7 +1850,7 @@ class MonAnaDrv(AnaDrv):
                 self.monitored_values.lock.acquire()
                 self.monitored_values.rpm = value
                 self.monitored_values.lock.release()
-            logging.debug('Rpm set to %s' % value)
+            _logger.debug('Rpm set to %s' % value)
 
             if self.attributes['RpmFbkCalc'].value:
                 if self.attributes['MonEn'].value:
@@ -1865,7 +1861,7 @@ class MonAnaDrv(AnaDrv):
                     self.attributes['RpmFbk'].set_value(value)
 
         else:
-            logging.debug('Rpm cannot be set to %s (out of range)' % value)
+            _logger.debug('Rpm cannot be set to %s (out of range)' % value)
 
     def set_stop_monitor(self):
         self.monitored_values.stop_event_lock.set()
@@ -1883,7 +1879,8 @@ class PIDController:
         self.mv = mv_init_value
         self.sample_time = sample_time
 
-        self.ctrl = PID(Kp=self.kp, Ki=self.ki, Kd=self.kd, output_limits=(mv_min, mv_max), sample_time=sample_time)
+        self.ctrl = PID(Kp=self.kp, Ki=self.ki, Kd=self.kd,
+                        output_limits=(mv_min, mv_max), sample_time=sample_time)
 
         self.thread = threading.Thread(target=self.loop)
         self.stop_flag = True
@@ -1893,21 +1890,21 @@ class PIDController:
         self.ctrl.output_limits = (mv_min, mv_max)
 
     def start(self):
-        logging.debug('Starting PID controller...')
+        _logger.debug('Starting PID controller...')
         self.ctrl.setpoint = self.sp
         self.stopped = False
         self.stop_flag = False
         self.thread.start()
-        logging.debug('Started')
+        _logger.debug('Started')
 
     def stop(self):
-        logging.debug('Stopping PID controller...')
+        _logger.debug('Stopping PID controller...')
         self.stopped = False
         self.stop_flag = True
         while not self.stopped:
             sleep(0.1)
         self.ctrl.reset()
-        logging.debug('Stopped')
+        _logger.debug('Stopped')
 
     def set_sp(self, sp):
         self.sp = sp
@@ -1944,7 +1941,7 @@ class PIDCtrl(SUCActiveElement):
                  P=100, Ti=10, Td=1):
         super().__init__(tag_name, tag_description)
 
-        self.op_src_mode = OperationSourceModeActiveElements()
+        self.op_src_mode = OperationSourceMode()
 
         self.pv_scl_min = pv_scl_min
         self.pv_scl_max = pv_scl_max
@@ -1972,8 +1969,10 @@ class PIDCtrl(SUCActiveElement):
         self._add_attribute(Attribute('PVSclMin', float, init_value=pv_scl_min))
         self._add_attribute(Attribute('PVSclMax', float, init_value=pv_scl_max))
         self._add_attribute(Attribute('PVUnit', int, init_value=pv_unit))
-        self._add_attribute(Attribute('SPMan', float, init_value=sp_man_min, sub_cb=self.set_sp_man))
-        self._add_attribute(Attribute('SPInt', float, init_value=sp_int_min, sub_cb=self.set_sp_int))
+        self._add_attribute(
+            Attribute('SPMan', float, init_value=sp_man_min, sub_cb=self.set_sp_man))
+        self._add_attribute(
+            Attribute('SPInt', float, init_value=sp_int_min, sub_cb=self.set_sp_int))
         self._add_attribute(Attribute('SPSclMin', float, init_value=sp_scl_min))
         self._add_attribute(Attribute('SPSclMax', float, init_value=sp_scl_max))
         self._add_attribute(Attribute('SPUnit', int, init_value=sp_unit))
@@ -2022,31 +2021,31 @@ class PIDCtrl(SUCActiveElement):
         if self._valid_value(value, v_min, v_max):
             self.attributes['SP'].set_value(value)
             self.ctrl.set_sp(value)
-            logging.debug('SP set to %s' % value)
+            _logger.debug('SP set to %s' % value)
         else:
-            logging.debug('SP cannot be set to %s (out of range)' % value)
+            _logger.debug('SP cannot be set to %s (out of range)' % value)
 
     def set_sp_man(self, value):
-        logging.debug('SPMan set to %s' % value)
+        _logger.debug('SPMan set to %s' % value)
         if self.op_src_mode.attributes['SrcManAct'].value and self.op_src_mode.attributes['StateAutAct'].value:
             self._set_sp(value, self.sp_man_min, self.sp_man_max)
 
     def set_sp_int(self, value):
-        logging.debug('SPInt set to %s' % value)
+        _logger.debug('SPInt set to %s' % value)
         if self.op_src_mode.attributes['SrcIntAct'].value and self.op_src_mode.attributes['StateAutAct'].value:
             self._set_sp(value, self.sp_int_min, self.sp_int_max)
 
     def set_mv_man(self, value):
-        logging.debug('MVMan set to %s' % value)
+        _logger.debug('MVMan set to %s' % value)
         if self.op_src_mode.attributes['StateOpAct'].value:
             self._set_mv(value, self.mv_min, self.mv_max)
 
     def _set_mv(self, value, v_min, v_max):
         if self._valid_value(value, v_min, v_max):
             self.attributes['MV'].set_value(value)
-            logging.debug('MV set to %s' % value)
+            _logger.debug('MV set to %s' % value)
         else:
-            logging.debug('MV cannot be set to %s (out of range)' % value)
+            _logger.debug('MV cannot be set to %s (out of range)' % value)
 
     def _update_mv_int_loop(self):
         while not self._stop_update_mv_flag:

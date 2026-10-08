@@ -1,5 +1,7 @@
 import logging
 
+_logger = logging.getLogger(__name__)
+
 
 class CommandEnControl:
     def __init__(self):
@@ -19,14 +21,14 @@ class CommandEnControl:
             'restart': {'default': False, 'value': False, 'bit_no': 9, 'int': 512},
             'complete': {'default': False, 'value': False, 'bit_no': 10, 'int': 1024},
         }
-        self.hold_enabled = True
-        self.pause_enabled = True
+        self.hold_enabled = False
+        self.pause_enabled = False
         self.restart_enabled = True
+        self.__restart_enabled_actual = True
 
     def set_default(self):
         """
         Applies default values to all command enable flags.
-        :return:
         """
         for command_en in self.command_en:
             self.command_en[command_en]['value'] = self.command_en[command_en]['default']
@@ -34,7 +36,6 @@ class CommandEnControl:
     def disable_all(self):
         """
         Sets False to all command enable flags.
-        :return:
         """
         for command_en in self.command_en:
             self.command_en[command_en]['value'] = False
@@ -42,8 +43,12 @@ class CommandEnControl:
     def is_enabled(self, cmd: str):
         """
         Checks if a given command is enabled right now.
-        :param cmd: Command to check.
-        :return: Command enable flag state.
+
+        Args:
+            cmd (str): Command to check.
+
+        Returns:
+            bool: Command enable flag state.
         """
         if cmd in self.command_en.keys():
             return self.command_en[cmd]['value']
@@ -53,7 +58,9 @@ class CommandEnControl:
     def get_command_en(self):
         """
         Calculates a sum of all command enable flags.
-        :return: Sum of all command enable flags.
+
+        Returns:
+            int: Sum of all command enable flags.
         """
         command_en_sum = 0
         for command in self.command_en.values():
@@ -64,9 +71,10 @@ class CommandEnControl:
     def set_command_en(self, cmd: str, value: bool):
         """
         Sets a specific command enable to a given value.
-        :param cmd: Command enable flag.
-        :param value: Value to be set.
-        :return:
+
+        Args:
+            cmd (str): Command enable flag.
+            value (bool): Value to be set.
         """
         if cmd in self.command_en.keys():
             self.command_en[cmd]['value'] = value
@@ -74,37 +82,58 @@ class CommandEnControl:
     def enable_hold_loop(self, value: bool):
         """
         Enables hold loop.
-        :param value: True if the hold loop is to active and False if to disable.
-        :return:
+
+        Args:
+            value (bool): True if the hold loop is to active and False if to disable.
         """
         self.hold_enabled = value
 
     def enable_pause_loop(self, value: bool):
         """
         Enables pause loop.
-        :param value: True if the pause loop is to active and False if to disable.
-        :return:
+
+        Args:
+            value (bool): True if the pause loop is to active and False if to disable.
         """
         self.pause_enabled = value
 
     def enable_restart(self, value: bool):
         """
         Enables restart loop.
-        :param value: True if the restart command is to active and False if to disable.
-        :return:
+
+        Args:
+            value (bool): True if the restart command is to active and False if to disable.
         """
         self.restart_enabled = value
+        self.__restart_enabled_actual = value
+
+    def disable_restart_temporarily(self):
+        """
+        Disables restart command without overriding the actual setting.
+        """
+        self.restart_enabled = False
+        self.set_command_en('restart', False)
+
+    def restore_restart(self):
+        """
+        Restores the restart command to the actual setting.
+        """
+        self.restart_enabled = self.__restart_enabled_actual
 
     def execute(self, state: str):
         """
         Executes command enable changes required for a certain state.
-        :param state: Given state.
-        :return:
+
+        Args:
+            state (str): Given state.
         """
-        logging.debug(f'CommandEn changed to correspond {state}')
+        _logger.debug(f'CommandEn changed to correspond {state}')
         exec(f'self._execute_{state}()')
 
     def _execute_undefined(self):
+        """
+        Disables all command enable flags.
+        """
         self.disable_all()
 
     def _execute_idle(self):
@@ -118,8 +147,7 @@ class CommandEnControl:
             self.set_command_en('pause', False)
             self.set_command_en('resume', False)
         self.set_command_en('abort', True)
-        if self.restart_enabled:
-            self.set_command_en('restart', False)
+        self.set_command_en('restart', False)
         self.set_command_en('complete', False)
 
     def _execute_starting(self):
@@ -133,8 +161,7 @@ class CommandEnControl:
             self.set_command_en('pause', False)
             self.set_command_en('resume', False)
         self.set_command_en('abort', True)
-        if self.restart_enabled:
-            self.set_command_en('restart', False)
+        self.set_command_en('restart', False)
         self.set_command_en('complete', True)
 
     def _execute_execute(self):
@@ -163,8 +190,7 @@ class CommandEnControl:
             self.set_command_en('pause', False)
             self.set_command_en('resume', False)
         self.set_command_en('abort', True)
-        if self.restart_enabled:
-            self.set_command_en('restart', False)
+        self.set_command_en('restart', False)
         self.set_command_en('complete', False)
 
     def _execute_completed(self):
@@ -178,8 +204,7 @@ class CommandEnControl:
             self.set_command_en('pause', False)
             self.set_command_en('resume', False)
         self.set_command_en('abort', True)
-        if self.restart_enabled:
-            self.set_command_en('restart', False)
+        self.set_command_en('restart', False)
         self.set_command_en('complete', False)
 
     def _execute_resuming(self):
@@ -193,8 +218,7 @@ class CommandEnControl:
             self.set_command_en('pause', False)
             self.set_command_en('resume', False)
         self.set_command_en('abort', True)
-        if self.restart_enabled:
-            self.set_command_en('restart', False)
+        self.set_command_en('restart', False)
         self.set_command_en('complete', True)
 
     def _execute_paused(self):
@@ -208,8 +232,7 @@ class CommandEnControl:
             self.set_command_en('pause', False)
             self.set_command_en('resume', True)
         self.set_command_en('abort', True)
-        if self.restart_enabled:
-            self.set_command_en('restart', False)
+        self.set_command_en('restart', False)
         self.set_command_en('complete', True)
 
     def _execute_pausing(self):
@@ -223,8 +246,7 @@ class CommandEnControl:
             self.set_command_en('pause', False)
             self.set_command_en('resume', False)
         self.set_command_en('abort', True)
-        if self.restart_enabled:
-            self.set_command_en('restart', False)
+        self.set_command_en('restart', False)
         self.set_command_en('complete', True)
 
     def _execute_holding(self):
@@ -238,8 +260,7 @@ class CommandEnControl:
             self.set_command_en('pause', False)
             self.set_command_en('resume', False)
         self.set_command_en('abort', True)
-        if self.restart_enabled:
-            self.set_command_en('restart', False)
+        self.set_command_en('restart', False)
         self.set_command_en('complete', False)
 
     def _execute_held(self):
@@ -253,8 +274,7 @@ class CommandEnControl:
             self.set_command_en('pause', False)
             self.set_command_en('resume', False)
         self.set_command_en('abort', True)
-        if self.restart_enabled:
-            self.set_command_en('restart', False)
+        self.set_command_en('restart', False)
         self.set_command_en('complete', False)
 
     def _execute_unholding(self):
@@ -268,8 +288,7 @@ class CommandEnControl:
             self.set_command_en('pause', False)
             self.set_command_en('resume', False)
         self.set_command_en('abort', True)
-        if self.restart_enabled:
-            self.set_command_en('restart', False)
+        self.set_command_en('restart', False)
         self.set_command_en('complete', True)
 
     def _execute_stopping(self):
@@ -283,8 +302,7 @@ class CommandEnControl:
             self.set_command_en('pause', False)
             self.set_command_en('resume', False)
         self.set_command_en('abort', True)
-        if self.restart_enabled:
-            self.set_command_en('restart', False)
+        self.set_command_en('restart', False)
         self.set_command_en('complete', False)
 
     def _execute_stopped(self):
@@ -298,8 +316,7 @@ class CommandEnControl:
             self.set_command_en('pause', False)
             self.set_command_en('resume', False)
         self.set_command_en('abort', True)
-        if self.restart_enabled:
-            self.set_command_en('restart', False)
+        self.set_command_en('restart', False)
         self.set_command_en('complete', False)
 
     def _execute_aborting(self):
@@ -313,8 +330,7 @@ class CommandEnControl:
             self.set_command_en('pause', False)
             self.set_command_en('resume', False)
         self.set_command_en('abort', False)
-        if self.restart_enabled:
-            self.set_command_en('restart', False)
+        self.set_command_en('restart', False)
         self.set_command_en('complete', False)
 
     def _execute_aborted(self):
@@ -328,8 +344,7 @@ class CommandEnControl:
             self.set_command_en('pause', False)
             self.set_command_en('resume', False)
         self.set_command_en('abort', False)
-        if self.restart_enabled:
-            self.set_command_en('restart', False)
+        self.set_command_en('restart', False)
         self.set_command_en('complete', False)
 
     def _execute_resetting(self):
@@ -343,6 +358,5 @@ class CommandEnControl:
             self.set_command_en('pause', False)
             self.set_command_en('resume', False)
         self.set_command_en('abort', True)
-        if self.restart_enabled:
-            self.set_command_en('restart', False)
+        self.set_command_en('restart', False)
         self.set_command_en('complete', False)

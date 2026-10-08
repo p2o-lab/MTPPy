@@ -1,5 +1,7 @@
 import logging
 
+from collections.abc import Callable
+
 from mtppy.attribute import Attribute
 from mtppy.state_codes import StateCodes
 from mtppy.command_codes import CommandCodes
@@ -9,16 +11,20 @@ from mtppy.procedure_control import ProcedureControl
 StateCodes = StateCodes()
 CommandCodes = CommandCodes()
 
+_logger = logging.getLogger(__name__)
+
 
 class StateMachine:
     def __init__(self, operation_source_mode: OperationSourceMode,
                  procedure_control: ProcedureControl,
-                 execution_routine: callable):
+                 execution_routine: Callable[[], None]):
         """
         Represents a state machine for a service.
-        :param operation_source_mode: Operation and source mode control.
-        :param procedure_control: Procedure control.
-        :param execution_routine: Execution routine for state changing.
+
+        Args:
+            operation_source_mode (OperationSourceMode): Operation and source mode control.
+            procedure_control (ProcedureControl): Procedure control.
+            execution_routine (Callable): Execution routine for state changing.
         """
 
         self.attributes = {
@@ -30,9 +36,10 @@ class StateMachine:
             'CommandEn': Attribute('CommandEn', int, init_value=0),
         }
 
-        self.op_src_mode = operation_source_mode
-        self.procedure_control = procedure_control
+        self.op_src_mode: OperationSourceMode = operation_source_mode
+        self.procedure_control: ProcedureControl = procedure_control
         self.execution_routine = execution_routine
+
         self.command_en_ctrl = CommandEnControl()
 
         self.act_state = StateCodes.idle
@@ -51,27 +58,46 @@ class StateMachine:
             self.command_execution(value)
 
     def command_execution(self, com_var: int):
+        # skip if command code was just reset to 0
+        if com_var == 0:
+            return
+
         if com_var not in CommandCodes.get_list_int():
-            logging.debug(f'Command Code {com_var} does not exist')
+            _logger.warning(f'Command Code {com_var} does not exist')
             return
 
         cmd_str = CommandCodes.int_code[com_var]
         if not self.command_en_ctrl.is_enabled(cmd_str):
-            logging.debug(f'CommandEn does not permit to execute {cmd_str} from state {self.get_current_state_str()}')
+            _logger.debug(
+                f'CommandEn does not permit to execute {cmd_str} from state {self.get_current_state_str()}')
             return
         else:
-            logging.debug(f'CommandEn permits to execute {cmd_str}')
+            _logger.debug(f'CommandEn permits to execute {cmd_str}')
 
+        # execute the command, if it is enabled will change the state thread to the requested state
         eval(f'self.{CommandCodes.int_code[com_var]}()')
+
+        # reset the command operation code
+        if self.op_src_mode.attributes['StateOpAct'].value:
+            self.attributes['CommandOp'].set_value(0)
+        elif self.op_src_mode.attributes['StateAutAct'].value and self.op_src_mode.attributes['SrcIntAct'].value:
+            self.attributes['CommandInt'].set_value(0)
+        elif self.op_src_mode.attributes['StateAutAct'].value and self.op_src_mode.attributes['SrcExtAct'].value:
+            self.attributes['CommandExt'].set_value(0)
 
     def start(self):
         if self.command_en_ctrl.is_enabled('start'):
+
             self.procedure_control.set_procedure_cur()
+            self.procedure_control.reset_procedure_commands()
             self.procedure_control.apply_procedure_parameters()
             self._change_state_to(StateCodes.starting)
 
     def restart(self):
         if self.command_en_ctrl.is_enabled('restart'):
+            self.procedure_control.set_procedure_cur()
+            self.procedure_control.reset_procedure_commands()
+            self.procedure_control.apply_procedure_parameters()
             self._change_state_to(StateCodes.starting)
 
     def complete(self):
@@ -111,7 +137,7 @@ class StateMachine:
             self._change_state_to(StateCodes.execute)
         elif self.act_state == StateCodes.starting:
             self._change_state_to(StateCodes.execute)
-        elif selt.act_state == StateCodes.execute:
+        elif self.act_state == StateCodes.execute:
             self._change_state_to(StateCodes.completing)
         elif self.act_state == StateCodes.completing:
             self._change_state_to(StateCodes.completed)
@@ -121,6 +147,9 @@ class StateMachine:
             self._change_state_to(StateCodes.execute)
         elif self.act_state == StateCodes.resetting:
             self._change_state_to(StateCodes.idle)
+            # fix for commands being enabled when procedure is not set
+            self.disable_commands_if_no_procedure(
+                self.procedure_control.attributes['ProcedureReq'].value)
         elif self.act_state == StateCodes.holding:
             self._change_state_to(StateCodes.held)
         elif self.act_state == StateCodes.unholding:
@@ -131,13 +160,53 @@ class StateMachine:
             self._change_state_to(StateCodes.aborted)
 
     def _change_state_to(self, new_state: int):
+        self.prev_state = self.act_state
         self.act_state = new_state
         self.attributes['StateCur'].set_value(new_state)
         new_state_str = StateCodes.int_code[new_state]
         self.command_en_ctrl.execute(new_state_str)
-        self.attributes['CommandEn'].set_value(self.command_en_ctrl.get_command_en())
+        self.update_command_en()
         self.execution_routine()
-        logging.debug(f'Service state changed to {new_state}')
+        _logger.debug(f'Service state changed to {new_state}')
 
-    def get_current_state_str(self):
+    def update_command_en(self):
+        """
+        Updates the CommandEn attribute based on the current enabled flags.
+        """
+        self.attributes['CommandEn'].set_value(self.command_en_ctrl.get_command_en())
+
+    def get_current_state_str(self) -> str:
+        """
+        Get the current state as a string.
+
+        Returns:
+            str: Current state as a string.
+        """
         return StateCodes.int_code[self.act_state]
+
+    def get_prev_state_str(self) -> str:
+        """
+        Get the previous state as a string.
+
+        Returns:
+            str: Previous state as a string.
+        """
+        return StateCodes.int_code[self.prev_state]
+
+    def disable_commands_if_no_procedure(self, value: int):
+        """
+        Disables all commands if value is 0 and the current state is idle.
+
+        Args:
+            value (int): Value of the ProcedureReq attribute.
+        """
+        if value == 0:
+            self.command_en_ctrl.disable_restart_temporarily()
+
+            if self.act_state is StateCodes.idle:
+                self.command_en_ctrl.disable_all()
+        else:
+            self.command_en_ctrl.restore_restart()
+
+            self.command_en_ctrl.execute(self.get_current_state_str())
+        self.update_command_en()
